@@ -1,0 +1,53 @@
+"""Paid provider budget, cache, reservation, and usage gateway (Stage 01A)."""
+
+from scoreclick.gateway.models import (
+    BudgetBlocked,
+    CacheKey,
+    CallPlan,
+    CostBound,
+    ExecutionMode,
+    GatewayPolicy,
+    GatewayResult,
+    LedgerEntry,
+    ProviderRequest,
+    ProviderResult,
+    ProviderUsage,
+    RateCard,
+    Reservation,
+    UsageSummary,
+)
+from scoreclick.gateway.service import (
+    build_provider_cache_key,
+    dispatch_provider_request,
+    plan_provider_calls,
+    purge_script_replay_cache,
+    report_provider_usage,
+    reserve_provider_attempt,
+    run_provider_call,
+    settle_provider_attempt,
+)
+
+__all__ = [
+    "BudgetBlocked",
+    "CacheKey",
+    "CallPlan",
+    "CostBound",
+    "ExecutionMode",
+    "GatewayPolicy",
+    "GatewayResult",
+    "LedgerEntry",
+    "ProviderRequest",
+    "ProviderResult",
+    "ProviderUsage",
+    "RateCard",
+    "Reservation",
+    "UsageSummary",
+    "build_provider_cache_key",
+    "dispatch_provider_request",
+    "plan_provider_calls",
+    "purge_script_replay_cache",
+    "report_provider_usage",
+    "reserve_provider_attempt",
+    "run_provider_call",
+    "settle_provider_attempt",
+]

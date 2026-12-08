@@ -1,0 +1,1 @@
+"""ScoreClick test suite."""
