@@ -135,6 +135,29 @@ from scoreclick.pipeline.review_feedback import (
     save_feedback_draft_revision,
     validate_feedback,
 )
+from scoreclick.pipeline.release import (
+    amend_release,
+    build_student_report,
+    commit_release,
+    deliver_report,
+    get_released_report,
+    render_student_report_pdf,
+    validate_release,
+)
+from scoreclick.pipeline.worker_jobs import (
+    claim_job,
+    get_batch_status,
+    recover_jobs,
+    run_job,
+)
+from scoreclick.pipeline.benchmark import (
+    compare_with_manual,
+    compute_quality_metrics,
+    load_reference_labels,
+    measure_batch_workflow,
+    run_benchmark_variant,
+    split_by_exam,
+)
 
 
 def _load_case_context(case_dir: Path) -> tuple[dict[str, Any], dict[str, str]]:
@@ -4009,6 +4032,709 @@ def run_feedback_approve(
     return EXIT_OK, payload
 
 
+def _parse_release_selection(selection_path: Path) -> list[str | dict[str, Any]]:
+    raw = json.loads(selection_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        if "report_revision_ids" in raw:
+            items = raw["report_revision_ids"]
+        elif "reports" in raw:
+            items = raw["reports"]
+        else:
+            items = raw.get("selections", [])
+    else:
+        items = raw
+    if not isinstance(items, list) or not items:
+        raise InvalidInputError("Release selection file must contain a non-empty list")
+    return items
+
+
+def _ensure_report_revision_ids(
+    scope: Scope,
+    items: Sequence[str | dict[str, Any]],
+    *,
+    db: Any,
+) -> list[str]:
+    from sqlalchemy import text
+
+    resolved_ids: list[str] = []
+    for entry in items:
+        if isinstance(entry, str):
+            resolved_ids.append(entry.strip())
+            continue
+        if isinstance(entry, dict) and "report_revision_id" in entry:
+            resolved_ids.append(str(entry["report_revision_id"]).strip())
+            continue
+        if isinstance(entry, dict) and "script_revision_id" in entry:
+            srev_id = str(entry["script_revision_id"])
+            score_rev = str(entry["score_revision"])
+            frev_id = str(entry["feedback_revision_id"])
+            with db.engine.connect() as conn:
+                ss = conn.execute(
+                    text(
+                        "SELECT ss.score_revision, ss.script_revision_id, ss.total_half_marks, ss.max_half_marks, "
+                        "ss.question_scores_json, sr.script_id, sr.batch_id, sr.student_ref, sr.binding_status, sr.blocks_release "
+                        "FROM score_snapshots ss JOIN script_revisions sr ON sr.script_revision_id = ss.script_revision_id "
+                        "WHERE ss.centre_id = :cid AND ss.script_revision_id = :srid AND ss.score_revision = :srev"
+                    ),
+                    {"cid": scope.centre_id, "srid": srev_id, "srev": score_rev},
+                ).mappings().first()
+                fr = conn.execute(
+                    text(
+                        "SELECT feedback_revision_id, valid, feedback_json FROM feedback_revisions "
+                        "WHERE centre_id = :cid AND feedback_revision_id = :frid"
+                    ),
+                    {"cid": scope.centre_id, "frid": frev_id},
+                ).mappings().first()
+            if ss is None or fr is None:
+                raise InvalidInputError(f"Cannot build report for unknown selection '{entry}'")
+            draft = build_student_report(
+                {
+                    "script_revision_id": ss["script_revision_id"],
+                    "script_id": ss["script_id"],
+                    "score_revision": ss["score_revision"],
+                    "total_half_marks": ss["total_half_marks"],
+                    "max_half_marks": ss["max_half_marks"],
+                    "question_scores": ss["question_scores_json"],
+                },
+                {
+                    "feedback_revision_id": fr["feedback_revision_id"],
+                    "valid": fr["valid"],
+                    "draft": fr["feedback_json"],
+                },
+                {
+                    "script_revision_id": ss["script_revision_id"],
+                    "batch_id": ss["batch_id"],
+                    "student_ref": ss["student_ref"],
+                    "binding_status": ss["binding_status"],
+                    "blocks_release": ss["blocks_release"],
+                },
+                scope=scope,
+                db=db,
+            )
+            resolved_ids.append(draft.report_revision_id)
+            continue
+        raise InvalidInputError(f"Unsupported release selection entry: {entry!r}")
+    return resolved_ids
+
+
+def run_release_preview(
+    case_dir: Path,
+    selection_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    tutor: str = "tutor_local",
+    role: str = "tutor",
+) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 10 `release preview` without delivering reports."""
+    started = time.perf_counter()
+    run_id = uuid.uuid4().hex
+    stage = "10-release-and-correction"
+    out_dir = case_dir / "out" / stage
+    summary_path = out_dir / "summary.json"
+    secrets: tuple[str, ...] = ()
+
+    if not selection_path.is_file():
+        return EXIT_INVALID_INPUT, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir)},
+                status="invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "release", "code": "missing_selection", "message": f"Missing selection file: {selection_path}"}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+        )
+
+    try:
+        manifest = read_case_manifest(case_dir / "case.json")
+        raw_items = _parse_release_selection(selection_path)
+        settings = load_settings(_resolve_default_env(case_dir, env))
+        secrets = settings.secret_values()
+        scope = _cli_tutor_scope(manifest.centre_id, tutor, role, action="release")
+    except (ScoreClickError, ValueError, json.JSONDecodeError) as exc:
+        return getattr(exc, "exit_code", EXIT_INVALID_INPUT), write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir)},
+                status="blocked" if getattr(exc, "exit_code", 2) == EXIT_BLOCKED_PREREQUISITE else "invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "release", "code": getattr(exc, "code", "invalid_input"), "message": scrub_text(str(exc), secrets)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+            secrets=secrets,
+        )
+
+    input_ids = {
+        "case_dir": str(case_dir),
+        "centre_id": manifest.centre_id,
+        "exam_id": manifest.exam_id,
+        "batch_id": manifest.batch_id,
+    }
+    try:
+        with open_services(settings) as services:
+            if services.db.check_schema().status != "ok":
+                return EXIT_BLOCKED_PREREQUISITE, write_stage_summary(
+                    summary_path,
+                    StageSummary(
+                        stage=stage,
+                        run_id=run_id,
+                        input_ids=input_ids,
+                        status="blocked",
+                        counts={"issues": 1},
+                        elapsed_seconds=time.perf_counter() - started,
+                        issues=[{"component": "database", "code": "schema_not_ready", "message": "Database schema not initialized"}],
+                        artifact_paths={"summary": str(summary_path)},
+                    ),
+                    secrets=secrets,
+                )
+            rep_ids = _ensure_report_revision_ids(scope, raw_items, db=services.db)
+            plan = validate_release(
+                scope,
+                manifest.batch_id,
+                rep_ids,
+                db=services.db,
+                next_test_at=manifest.next_test_at,
+            )
+    except ScoreClickError as exc:
+        return exc.exit_code, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids=input_ids,
+                status="blocked" if exc.exit_code == EXIT_BLOCKED_PREREQUISITE else "invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "release", "code": exc.code, "message": scrub_text(str(exc), secrets)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+            secrets=secrets,
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = out_dir / "release_plan.json"
+    plan_path.write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    exit_code = EXIT_OK if plan.valid else EXIT_BLOCKED_PREREQUISITE
+    payload = write_stage_summary(
+        summary_path,
+        StageSummary(
+            stage=stage,
+            run_id=run_id,
+            input_ids=input_ids,
+            status="ready_for_release" if plan.valid else "blocked",
+            counts={
+                "selected_reports": len(plan.selected_report_ids),
+                "ready_reports": len(plan.ready_reports),
+                "blockers": len(plan.blockers),
+                "pending_unselected": len(plan.pending_unselected),
+                "late_delivery": 1 if plan.late_delivery else 0,
+                "issues": len(plan.blockers),
+            },
+            elapsed_seconds=time.perf_counter() - started,
+            issues=[b.to_dict() for b in plan.blockers],
+            artifact_paths={
+                "summary": str(summary_path),
+                "release_plan": str(plan_path),
+            },
+            config=settings.to_safe_dict(),
+        ),
+        secrets=secrets,
+    )
+    return exit_code, payload
+
+
+def run_release_publish(
+    case_dir: Path,
+    selection_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    destination: str = "sandbox",
+    request_key: str,
+    tutor: str = "tutor_local",
+    role: str = "tutor",
+) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 10 `release publish` atomically and deliver reports to the authorized destination."""
+    started = time.perf_counter()
+    run_id = uuid.uuid4().hex
+    stage = "10-release-and-correction"
+    out_dir = case_dir / "out" / stage
+    summary_path = out_dir / "summary.json"
+    secrets: tuple[str, ...] = ()
+
+    if not selection_path.is_file():
+        return EXIT_INVALID_INPUT, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir)},
+                status="invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "release", "code": "missing_selection", "message": f"Missing selection file: {selection_path}"}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+        )
+
+    try:
+        manifest = read_case_manifest(case_dir / "case.json")
+        raw_items = _parse_release_selection(selection_path)
+        settings = load_settings(_resolve_default_env(case_dir, env))
+        secrets = settings.secret_values()
+        scope = _cli_tutor_scope(manifest.centre_id, tutor, role, action="release")
+    except (ScoreClickError, ValueError, json.JSONDecodeError) as exc:
+        return getattr(exc, "exit_code", EXIT_INVALID_INPUT), write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir)},
+                status="blocked" if getattr(exc, "exit_code", 2) == EXIT_BLOCKED_PREREQUISITE else "invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "release", "code": getattr(exc, "code", "invalid_input"), "message": scrub_text(str(exc), secrets)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+            secrets=secrets,
+        )
+
+    input_ids = {
+        "case_dir": str(case_dir),
+        "centre_id": manifest.centre_id,
+        "exam_id": manifest.exam_id,
+        "batch_id": manifest.batch_id,
+    }
+    try:
+        with open_services(settings) as services:
+            if services.db.check_schema().status != "ok":
+                return EXIT_BLOCKED_PREREQUISITE, write_stage_summary(
+                    summary_path,
+                    StageSummary(
+                        stage=stage,
+                        run_id=run_id,
+                        input_ids=input_ids,
+                        status="blocked",
+                        counts={"issues": 1},
+                        elapsed_seconds=time.perf_counter() - started,
+                        issues=[{"component": "database", "code": "schema_not_ready", "message": "Database schema not initialized"}],
+                        artifact_paths={"summary": str(summary_path)},
+                    ),
+                    secrets=secrets,
+                )
+            rep_ids = _ensure_report_revision_ids(scope, raw_items, db=services.db)
+            plan = validate_release(
+                scope,
+                manifest.batch_id,
+                rep_ids,
+                db=services.db,
+                next_test_at=manifest.next_test_at,
+            )
+            receipt = commit_release(
+                scope,
+                plan,
+                request_key,
+                db=services.db,
+                storage=services.storage,
+                destination=destination,
+            )
+            delivery_results = []
+            if not receipt.idempotent_replay:
+                for del_rec in receipt.deliveries:
+                    delivery_results.append(
+                        deliver_report(
+                            del_rec,
+                            destination,
+                            scope=scope,
+                            db=services.db,
+                            storage=services.storage,
+                        ).to_dict()
+                    )
+            else:
+                delivery_results = [d.to_dict() for d in receipt.deliveries]
+    except ScoreClickError as exc:
+        return exc.exit_code, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids=input_ids,
+                status="blocked" if exc.exit_code == EXIT_BLOCKED_PREREQUISITE else "invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "release", "code": exc.code, "message": scrub_text(str(exc), secrets)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+            secrets=secrets,
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_pdf_paths: list[str] = []
+    for rep in plan.ready_reports:
+        pdf_path = out_dir / f"{rep.report_revision_id}.pdf"
+        render_student_report_pdf(rep, out_path=pdf_path)
+        report_pdf_paths.append(str(pdf_path))
+
+    receipt_path = out_dir / "release_receipt.json"
+    receipt_path.write_text(
+        json.dumps(
+            {
+                **receipt.to_dict(),
+                "delivery_results": delivery_results,
+                "report_pdf_paths": report_pdf_paths,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    artifact_paths: dict[str, str] = {
+        "summary": str(summary_path),
+        "release_receipt": str(receipt_path),
+    }
+    if report_pdf_paths:
+        artifact_paths["report_pdf"] = report_pdf_paths[0]
+        for idx, p in enumerate(report_pdf_paths):
+            artifact_paths[f"report_pdf_{idx + 1}"] = p
+
+    payload = write_stage_summary(
+        summary_path,
+        StageSummary(
+            stage=stage,
+            run_id=run_id,
+            input_ids=input_ids,
+            status=receipt.batch_state,
+            counts={
+                "released_reports": len(receipt.deliveries),
+                "pending_unselected": len(plan.pending_unselected),
+                "idempotent_replay": 1 if receipt.idempotent_replay else 0,
+                "late_delivery": 1 if receipt.late_delivery else 0,
+                "report_pdfs": len(report_pdf_paths),
+                "issues": 0,
+            },
+            elapsed_seconds=time.perf_counter() - started,
+            issues=[],
+            artifact_paths=artifact_paths,
+            config=settings.to_safe_dict(),
+        ),
+        secrets=secrets,
+    )
+    return EXIT_OK, payload
+
+
+def run_batch_status(
+    case_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 11 `batch status` and emit out/11-API-and-worker-integration/summary.json."""
+    started = time.perf_counter()
+    run_id = uuid.uuid4().hex
+    stage = "11-API-and-worker-integration"
+    out_dir = case_dir / "out" / stage
+    summary_path = out_dir / "summary.json"
+    secrets: tuple[str, ...] = ()
+
+    try:
+        manifest = read_case_manifest(case_dir / "case.json")
+        settings = load_settings(_resolve_default_env(case_dir, env))
+        secrets = settings.secret_values()
+        scope = _cli_tutor_scope(manifest.centre_id, "operator_local", "operator")
+    except (ScoreClickError, ValueError) as exc:
+        return EXIT_INVALID_INPUT, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir)},
+                status="invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "batch", "code": "invalid_input", "message": str(exc)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+            secrets=secrets,
+        )
+
+    input_ids = {
+        "case_dir": str(case_dir),
+        "centre_id": manifest.centre_id,
+        "exam_id": manifest.exam_id,
+        "batch_id": manifest.batch_id,
+    }
+    try:
+        with open_services(settings) as services:
+            if services.db.check_schema().status != "ok":
+                return EXIT_BLOCKED_PREREQUISITE, write_stage_summary(
+                    summary_path,
+                    StageSummary(
+                        stage=stage,
+                        run_id=run_id,
+                        input_ids=input_ids,
+                        status="blocked",
+                        counts={"issues": 1},
+                        elapsed_seconds=time.perf_counter() - started,
+                        issues=[{"component": "database", "code": "schema_not_ready", "message": "Database schema not initialized"}],
+                        artifact_paths={"summary": str(summary_path)},
+                    ),
+                    secrets=secrets,
+                )
+            b_status = get_batch_status(scope, manifest.batch_id, db=services.db)
+    except ScoreClickError as exc:
+        return exc.exit_code, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids=input_ids,
+                status="blocked" if exc.exit_code == EXIT_BLOCKED_PREREQUISITE else "invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "batch", "code": exc.code, "message": scrub_text(str(exc), secrets)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+            secrets=secrets,
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    status_path = out_dir / "batch_status.json"
+    status_path.write_text(json.dumps(b_status.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    payload = write_stage_summary(
+        summary_path,
+        StageSummary(
+            stage=stage,
+            run_id=run_id,
+            input_ids=input_ids,
+            status=b_status.state,
+            counts={
+                "total_scripts": b_status.script_counts.get("total", 0),
+                "open_review_items": int(b_status.review_blockers.get("open_total", 0)),
+                "release_blockers": int(b_status.review_blockers.get("release_blockers", 0)),
+                "failure_count": len(b_status.failure_reasons),
+                "issues": int(b_status.review_blockers.get("release_blockers", 0)),
+            },
+            elapsed_seconds=time.perf_counter() - started,
+            issues=list(b_status.failure_reasons),
+            artifact_paths={
+                "summary": str(summary_path),
+                "batch_status": str(status_path),
+            },
+            config=settings.to_safe_dict(),
+        ),
+        secrets=secrets,
+    )
+    return EXIT_OK, payload
+
+
+def run_worker_run(
+    *,
+    case_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    worker_id: str | None = None,
+    lease_seconds: float = 60.0,
+    max_jobs: int = 50,
+    adapters: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 11 `worker run`: recover expired/transient jobs, then claim & run available stage jobs."""
+    started = time.perf_counter()
+    run_id = uuid.uuid4().hex
+    stage = "11-API-and-worker-integration"
+    wid = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
+    secrets: tuple[str, ...] = ()
+
+    try:
+        resolved_env = _resolve_default_env(case_dir, env) if case_dir is not None else (env or _load_env_file(Path.cwd() / ".env"))
+        settings = load_settings(resolved_env)
+        secrets = settings.secret_values()
+        centre_id: str | None = None
+        if case_dir is not None and (case_dir / "case.json").is_file():
+            centre_id = read_case_manifest(case_dir / "case.json").centre_id
+    except (ScoreClickError, ValueError) as exc:
+        err_payload = {"stage": stage, "run_id": run_id, "status": "invalid_input", "error": str(exc)}
+        return EXIT_INVALID_INPUT, err_payload
+
+    results: list[dict[str, Any]] = []
+    try:
+        with open_services(settings) as services:
+            if services.db.check_schema().status != "ok":
+                return EXIT_BLOCKED_PREREQUISITE, {"stage": stage, "run_id": run_id, "status": "blocked", "error": "Database schema not initialized"}
+            recovery = recover_jobs(None, {"max_attempts": 3}, db=services.db, centre_id=centre_id)
+            for _ in range(max(1, max_jobs)):
+                lease = claim_job(wid, lease_seconds, db=services.db, centre_id=centre_id)
+                if lease is None:
+                    break
+                job_scope = Scope(wid, lease.centre_id, Role.OPERATOR, Role.OPERATOR)
+                res = run_job(lease, adapters or {}, db=services.db, storage=services.storage, scope=job_scope)
+                results.append(res.to_dict())
+    except ScoreClickError as exc:
+        return exc.exit_code, {"stage": stage, "run_id": run_id, "status": "blocked", "error": scrub_text(str(exc), secrets)}
+
+    payload: dict[str, Any] = {
+        "stage": stage,
+        "run_id": run_id,
+        "worker_id": wid,
+        "status": "worker_drained",
+        "recovery": recovery.to_dict(),
+        "jobs_processed": len(results),
+        "results": results,
+        "elapsed_seconds": round(time.perf_counter() - started, 6),
+    }
+    if case_dir is not None:
+        out_dir = case_dir / "out" / stage
+        summary_path = out_dir / "summary.json"
+        payload = write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir), "worker_id": wid},
+                status="worker_drained",
+                counts={
+                    "jobs_processed": len(results),
+                    "requeued_on_recovery": recovery.requeued_count,
+                    "preserved_committed": recovery.preserved_committed_count,
+                    "manual_intervention": recovery.manual_intervention_count,
+                    "issues": recovery.manual_intervention_count,
+                },
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[],
+                artifact_paths={"summary": str(summary_path)},
+                config=settings.to_safe_dict(),
+            ),
+            secrets=secrets,
+        )
+    return EXIT_OK, payload
+
+
+def run_benchmark_evaluate(
+    case_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    split_name: str = "holdout",
+) -> tuple[int, dict[str, Any]]:
+    """Execute Stage 12 `benchmark evaluate` comparing text-only vs selective-vision variants on real held-out labels."""
+    started = time.perf_counter()
+    run_id = uuid.uuid4().hex
+    stage = "12-real-script-benchmark"
+    out_dir = case_dir / "out" / stage
+    summary_path = out_dir / "summary.json"
+
+    bench_dir = case_dir / "benchmark"
+    gold_path = bench_dir / "gold-labels.json"
+    split_path = bench_dir / "split-assignments.json"
+    missing = [str(p) for p in (gold_path, split_path) if not p.is_file()]
+    if missing:
+        return EXIT_BLOCKED_PREREQUISITE, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir), "split": split_name},
+                status="blocked",
+                counts={"issues": len(missing)},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[
+                    {
+                        "component": "benchmark",
+                        "code": "missing_real_benchmark_inputs",
+                        "message": f"Real benchmark inputs missing: {missing}",
+                        "missing_inputs": missing,
+                    }
+                ],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+        )
+
+    try:
+        gold_raw = json.loads(gold_path.read_text(encoding="utf-8"))
+        split_raw = json.loads(split_path.read_text(encoding="utf-8"))
+        dataset = load_reference_labels(gold_raw.get("exams", []), gold_raw.get("labels", []))
+        eval_split = split_by_exam(dataset, split_raw)
+        pred_text = run_benchmark_variant(eval_split, {"variant": "paddle_text_only"}, split_name=split_name)
+        pred_vis = run_benchmark_variant(
+            eval_split,
+            {"variant": "paddle_plus_selective_vision", "baseline_predictions": pred_text.baseline_reference},
+            split_name=split_name,
+        )
+        m_text = compute_quality_metrics(dataset, pred_text)
+        m_vis = compute_quality_metrics(dataset, pred_vis)
+
+        wf_metrics = None
+        pilot_cmp = None
+        tutor_log_path = bench_dir / "tutor-log.json"
+        batch_run_path = bench_dir / "batch-run.json"
+        if tutor_log_path.is_file() and batch_run_path.is_file():
+            wf_metrics = measure_batch_workflow(
+                json.loads(batch_run_path.read_text(encoding="utf-8")),
+                json.loads(tutor_log_path.read_text(encoding="utf-8")),
+            )
+        baseline_path = bench_dir / "manual-baseline.json"
+        if baseline_path.is_file():
+            pilot_cmp = compare_with_manual(
+                json.loads(baseline_path.read_text(encoding="utf-8")),
+                {"workflow": wf_metrics} if wf_metrics is not None else {},
+            )
+    except (ScoreClickError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return EXIT_INVALID_INPUT, write_stage_summary(
+            summary_path,
+            StageSummary(
+                stage=stage,
+                run_id=run_id,
+                input_ids={"case_dir": str(case_dir), "split": split_name},
+                status="invalid_input",
+                counts={"issues": 1},
+                elapsed_seconds=time.perf_counter() - started,
+                issues=[{"component": "benchmark", "code": "invalid_input", "message": str(exc)}],
+                artifact_paths={"summary": str(summary_path)},
+            ),
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / "benchmark_report.json"
+    report_payload = {
+        "dataset": dataset.to_dict(),
+        "split": eval_split.to_dict(),
+        "paddle_text_only": {"predictions": pred_text.to_dict(), "metrics": m_text.to_dict()},
+        "paddle_plus_selective_vision": {"predictions": pred_vis.to_dict(), "metrics": m_vis.to_dict()},
+        "workflow": wf_metrics.to_dict() if wf_metrics is not None else None,
+        "manual_comparison": pilot_cmp.to_dict() if pilot_cmp is not None else None,
+    }
+    report_path.write_text(json.dumps(report_payload, indent=2) + "\n", encoding="utf-8")
+
+    payload = write_stage_summary(
+        summary_path,
+        StageSummary(
+            stage=stage,
+            run_id=run_id,
+            input_ids={"case_dir": str(case_dir), "split": split_name},
+            input_hashes={"gold_labels_sha256": sha256_file(gold_path), "split_sha256": sha256_file(split_path)},
+            status="evaluated",
+            counts={
+                "holdout_labels": len(eval_split.holdout_labels),
+                "teacher_disagreements": len(dataset.teacher_disagreements),
+                "errors_corrected_by_vision": pred_vis.errors_corrected_by_vision,
+                "errors_introduced_by_vision": pred_vis.errors_introduced_by_vision,
+                "issues": 0,
+            },
+            elapsed_seconds=time.perf_counter() - started,
+            issues=[],
+            artifact_paths={
+                "summary": str(summary_path),
+                "benchmark_report": str(report_path),
+            },
+        ),
+    )
+    return EXIT_OK, payload
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for `scoreclick`."""
     parser = argparse.ArgumentParser(prog="scoreclick", description="ScoreClick CLI")
@@ -4116,6 +4842,40 @@ def build_parser() -> argparse.ArgumentParser:
     fb_app_cmd.add_argument("--selection", required=True, help="Path to reviewed-feedback.json")
     fb_app_cmd.add_argument("--tutor", default="tutor_local")
     fb_app_cmd.add_argument("--role", default="tutor")
+
+    rel_cmd = subparsers.add_parser("release", help="Report assembly, validation, publishing, and amendment (Stage 10)")
+    rel_sub = rel_cmd.add_subparsers(dest="release_command", required=True)
+    rel_prev_cmd = rel_sub.add_parser("preview", help="Preview and validate release selection without delivering")
+    rel_prev_cmd.add_argument("--case", required=True, help="Path to case directory")
+    rel_prev_cmd.add_argument("--selection", required=True, help="Path to ready-reports.json")
+    rel_prev_cmd.add_argument("--tutor", default="tutor_local")
+    rel_prev_cmd.add_argument("--role", default="tutor")
+    rel_pub_cmd = rel_sub.add_parser("publish", help="Commit and deliver approved report selection idempotently")
+    rel_pub_cmd.add_argument("--case", required=True, help="Path to case directory")
+    rel_pub_cmd.add_argument("--selection", required=True, help="Path to ready-reports.json")
+    rel_pub_cmd.add_argument("--destination", default="sandbox", choices=["sandbox", "email_stub", "portal_stub"])
+    rel_pub_cmd.add_argument("--request-key", required=True, help="Unique centre-scoped release idempotency key")
+    rel_pub_cmd.add_argument("--tutor", default="tutor_local")
+    rel_pub_cmd.add_argument("--role", default="tutor")
+
+    batch_cmd = subparsers.add_parser("batch", help="Batch operations and status (Stage 11)")
+    batch_sub = batch_cmd.add_subparsers(dest="batch_command", required=True)
+    batch_status_cmd = batch_sub.add_parser("status", help="Inspect scoped batch operational status")
+    batch_status_cmd.add_argument("--case", required=True, help="Path to case directory")
+
+    worker_cmd = subparsers.add_parser("worker", help="Background stage worker and lease recovery (Stage 11)")
+    worker_sub = worker_cmd.add_subparsers(dest="worker_command", required=True)
+    worker_run_cmd = worker_sub.add_parser("run", help="Recover expired jobs, claim queued jobs, and commit outputs")
+    worker_run_cmd.add_argument("--case", default=None, help="Optional case directory for env and summary output")
+    worker_run_cmd.add_argument("--worker-id", default=None)
+    worker_run_cmd.add_argument("--lease-seconds", type=float, default=60.0)
+    worker_run_cmd.add_argument("--max-jobs", type=int, default=50)
+
+    bench_cmd = subparsers.add_parser("benchmark", help="Real-script benchmark evaluation (Stage 12)")
+    bench_sub = bench_cmd.add_subparsers(dest="benchmark_command", required=True)
+    bench_eval_cmd = bench_sub.add_parser("evaluate", help="Compare text-only vs selective vision grading on real labels")
+    bench_eval_cmd.add_argument("--case", required=True, help="Path to case directory")
+    bench_eval_cmd.add_argument("--split", default="holdout", choices=["development", "holdout"])
 
     return parser
 
@@ -4273,6 +5033,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             selection_path=Path(args.selection),
             tutor=args.tutor,
             role=args.role,
+        )
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if args.command == "release" and args.release_command == "preview":
+        exit_code, payload = run_release_preview(
+            Path(args.case),
+            selection_path=Path(args.selection),
+            tutor=args.tutor,
+            role=args.role,
+        )
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if args.command == "release" and args.release_command == "publish":
+        exit_code, payload = run_release_publish(
+            Path(args.case),
+            selection_path=Path(args.selection),
+            destination=args.destination,
+            request_key=args.request_key,
+            tutor=args.tutor,
+            role=args.role,
+        )
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if args.command == "batch" and args.batch_command == "status":
+        exit_code, payload = run_batch_status(Path(args.case))
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if args.command == "worker" and args.worker_command == "run":
+        exit_code, payload = run_worker_run(
+            case_dir=Path(args.case) if args.case else None,
+            worker_id=args.worker_id,
+            lease_seconds=args.lease_seconds,
+            max_jobs=args.max_jobs,
+        )
+        print(json.dumps(payload, indent=2))
+        return exit_code
+
+    if args.command == "benchmark" and args.benchmark_command == "evaluate":
+        exit_code, payload = run_benchmark_evaluate(
+            Path(args.case),
+            split_name=args.split,
         )
         print(json.dumps(payload, indent=2))
         return exit_code
