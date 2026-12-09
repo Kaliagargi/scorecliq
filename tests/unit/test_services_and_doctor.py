@@ -61,7 +61,7 @@ class TestServicesAndDoctor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._settings(Path(tmp) / "blobs")
             fake_db = _FakeDb(
-                DatabaseStatus("ok", "0011_review_and_feedback", "0011_review_and_feedback"),
+                DatabaseStatus("ok", "0012_release_correction", "0012_release_correction"),
                 WorkerStatus("offline", 0, 0),
             )
             created_storage: list[PrivateBlobStorage] = []
@@ -90,7 +90,7 @@ class TestServicesAndDoctor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._settings(Path(tmp) / "blobs")
             fake_db = _FakeDb(
-                DatabaseStatus("ok", "0011_review_and_feedback", "0011_review_and_feedback"),
+                DatabaseStatus("ok", "0012_release_correction", "0012_release_correction"),
                 WorkerStatus("offline", 0, 0, "no workers registered"),
             )
             services = open_services(
@@ -104,7 +104,7 @@ class TestServicesAndDoctor(unittest.TestCase):
             self.assertTrue(readiness.ready)
             self.assertEqual(readiness.database, "ok")
             self.assertEqual(readiness.blob_write_read, "ok")
-            self.assertEqual(readiness.schema_version, "0011_review_and_feedback")
+            self.assertEqual(readiness.schema_version, "0012_release_correction")
             self.assertEqual(readiness.worker, "offline")
             self.assertEqual(readiness.config["database"], "ok")
             self.assertEqual(readiness.config["worker"], "offline")
@@ -126,7 +126,7 @@ class TestServicesAndDoctor(unittest.TestCase):
 
             # Ready DB + storage -> exit 0 + summary.json written (even when password == 'postgres')
             fake_db = _FakeDb(
-                DatabaseStatus("ok", "0011_review_and_feedback", "0011_review_and_feedback"),
+                DatabaseStatus("ok", "0012_release_correction", "0012_release_correction"),
                 WorkerStatus("running", 1, 1),
             )
             env = {
@@ -151,7 +151,7 @@ class TestServicesAndDoctor(unittest.TestCase):
             self.assertEqual(written["status"], "ready")
             self.assertEqual(written["config"]["database"], "ok")
             self.assertEqual(written["config"]["blob_write_read"], "ok")
-            self.assertEqual(written["config"]["schema_version"], "0011_review_and_feedback")
+            self.assertEqual(written["config"]["schema_version"], "0012_release_correction")
             self.assertEqual(written["config"]["worker"], "running")
             self.assertTrue(written["config"]["database_url"].startswith("postgresql+psycopg2://u:***@"))
             self.assertNotIn(":postgres@", summary_file.read_text(encoding="utf-8"))
@@ -159,7 +159,7 @@ class TestServicesAndDoctor(unittest.TestCase):
 
             # Blocked DB prerequisite -> exit 3
             blocked_db = _FakeDb(
-                DatabaseStatus("schema_missing", None, "0011_review_and_feedback", "schema_migrations missing"),
+                DatabaseStatus("schema_missing", None, "0012_release_correction", "schema_migrations missing"),
                 WorkerStatus("unknown", 0, 0),
             )
             with patch("scoreclick.cli.main.open_services") as mock_open:
