@@ -47,6 +47,7 @@ export interface QuestionSpec {
 }
 
 export interface ExamRecord {
+  rubricDraftError?: string
   examId: string
   title: string
   board: string

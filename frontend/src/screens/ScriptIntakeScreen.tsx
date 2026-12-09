@@ -22,10 +22,10 @@ export const ScriptIntakeScreen: React.FC = () => {
   const navigate = useNavigate()
 
   const activeBatch = batches.find((b) => b.batchId === batchId)
-  const targetExam = exams.find((e) => e.examId === (activeBatch?.examId ?? examId)) ?? exams[0]
+  const targetExam = exams.find((e) => e.examId === (activeBatch?.examId ?? examId))
 
   const [className, setClassName] = useState(activeBatch?.className ?? 'Class 10-A')
-  const [nextTestAt, setNextTestAt] = useState(activeBatch?.nextTestAt ?? targetExam.nextTestAt)
+  const [nextTestAt, setNextTestAt] = useState<string | null>(null)
   const [uploadRoll, setUploadRoll] = useState('STU-161')
   const [uploadName, setUploadName] = useState('Raghav Menon')
   const [uploadFile, setUploadFile] = useState('STU-161_Raghav.pdf')
@@ -53,6 +53,17 @@ export const ScriptIntakeScreen: React.FC = () => {
 
   const missingPageScripts = batchScripts.filter((s) => s.bindingStatus === 'missing_pages')
   const budgetBlockedScripts = batchScripts.filter((s) => Object.values(s.questions).some((q) => q.budgetBlockedSecondRead))
+
+  if (!targetExam) {
+    return (
+      <TutorShell>
+        <p role="status">Exam details are unavailable for this intake page.</p>
+        <button type="button" onClick={() => navigate('/batches')}>Back to Batches</button>
+      </TutorShell>
+    )
+  }
+
+  const rubricRequired = dataMode === 'live' && targetExam.rubricStatus !== 'approved'
 
   return (
     <TutorShell>
@@ -95,7 +106,7 @@ export const ScriptIntakeScreen: React.FC = () => {
               <label className="space-y-1">
                 <span className="text-[#A9A49A]">Next Test At</span>
                 <input
-                  value={nextTestAt}
+                  value={nextTestAt ?? targetExam.nextTestAt}
                   onChange={(e) => setNextTestAt(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg bg-[#101011] border border-[#323238] text-[#F6F3ED] font-mono"
                 />
@@ -111,7 +122,7 @@ export const ScriptIntakeScreen: React.FC = () => {
               type="button"
               disabled={!targetExam.rubricRevisionId}
               onClick={async () => {
-                const created = await createBatchForExam(targetExam.examId, className, nextTestAt)
+                const created = await createBatchForExam(targetExam.examId, className, nextTestAt ?? targetExam.nextTestAt)
                 navigate(`/batches/${created.batchId}/intake`, { replace: true })
               }}
               className="tap-target px-5 py-2.5 rounded-lg bg-[#E3CAA0] text-[#101011] text-xs font-semibold disabled:opacity-40"
@@ -212,7 +223,18 @@ export const ScriptIntakeScreen: React.FC = () => {
                 {dataMode === 'live' ? 'Upload Student Script PDF (Runs Stages 05–08 on PostgreSQL)' : 'Upload or Retry Student PDF'}
               </h2>
               {dataMode === 'live' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs items-center">
+                rubricRequired ? (
+                  <div role="status" className="space-y-2 text-sm">
+                    <p>{targetExam.rubricDraftError ?? 'Approve the exam rubric before uploading scripts.'}</p>
+                    <button
+                      type="button"
+                      className="text-[#E3CAA0] underline"
+                      onClick={() => navigate(`/exams/${targetExam.examId}/setup`)}
+                    >
+                      Open Exam Setup
+                    </button>
+                  </div>
+                ) : <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs items-center">
                   <input
                     value={uploadRoll}
                     onChange={(e) => setUploadRoll(e.target.value)}

@@ -133,15 +133,15 @@ const ScoreClickContext = createContext<ScoreClickContextValue | null>(null)
 
 export const ScoreClickProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [actor, setActor] = useState<SessionActor | null>(DEMO_ACTORS[0])
-  const [dataMode, setDataModeState] = useState<DataSourceMode>('fixture')
+  const [dataMode, setDataModeState] = useState<DataSourceMode>('live')
   const [liveBackendHealthy, setLiveBackendHealthy] = useState<boolean | null>(null)
 
-  const [exams, setExams] = useState<ExamRecord[]>(PILOT_EXAMS)
-  const [batches, setBatches] = useState<BatchRecord[]>(PILOT_BATCHES)
-  const [scripts, setScripts] = useState<ScriptRecord[]>(INITIAL_SCRIPTS)
-  const [reviewItems, setReviewItems] = useState<ReviewItemRecord[]>(INITIAL_REVIEW_ITEMS)
-  const [receipts, setReceipts] = useState<ReleaseReceiptRecord[]>(INITIAL_RECEIPTS)
-  const [activeBatchId, setActiveBatchId] = useState<string | null>(PILOT_BATCHES[0].batchId)
+  const [exams, setExams] = useState<ExamRecord[]>([])
+  const [batches, setBatches] = useState<BatchRecord[]>([])
+  const [scripts, setScripts] = useState<ScriptRecord[]>([])
+  const [reviewItems, setReviewItems] = useState<ReviewItemRecord[]>([])
+  const [receipts, setReceipts] = useState<ReleaseReceiptRecord[]>([])
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null)
   const [announcement, setAnnouncement] = useState('')
   // Stores raw server RubricDraft payloads by examId for POST /rubrics/approve
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -200,9 +200,12 @@ export const ScoreClickProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         setBatches(mappedBatches)
         setReceipts(mapApiReleases(relRes))
 
-        const targetBid = focusBatchId ?? activeBatchId ?? mappedBatches[0]?.batchId ?? null
+        const preferredBatchId = focusBatchId ?? activeBatchId
+        const targetBid = mappedBatches.find((batch) => batch.batchId === preferredBatchId)?.batchId
+          ?? mappedBatches[0]?.batchId
+          ?? null
+        setActiveBatchId(targetBid)
         if (targetBid) {
-          setActiveBatchId(targetBid)
           const [scRes, qRes] = await Promise.all([
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             apiJson<{ exam_id: string; scripts: any[] }>(`/v1/batches/${targetBid}/scripts`, actor),
@@ -241,11 +244,16 @@ export const ScoreClickProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         setActiveBatchId(PILOT_BATCHES[0].batchId)
         announce('Switched to Pilot Fixture Adapter')
       } else {
-        void refreshLiveState()
+        setExams([])
+        setBatches([])
+        setScripts([])
+        setReviewItems([])
+        setReceipts([])
+        setActiveBatchId(null)
         announce('Switched to Live PostgreSQL API')
       }
     },
-    [refreshLiveState, announce],
+    [announce],
   )
 
   useEffect(() => {

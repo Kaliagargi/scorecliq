@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { BookCheck, CheckCircle2, FileText, Lock, ShieldCheck } from 'lucide-react'
 import { useScoreClick } from '../context/ScoreClickContext'
@@ -44,6 +44,13 @@ export const ExamSetupScreen: React.FC = () => {
   const [bookFile, setBookFile] = useState<File | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (existing) {
+      setForm(existing)
+      setSelectedQid(existing.questions[0]?.questionId ?? 'Q4')
+    }
+  }, [existing])
 
   const readOnly = form.rubricStatus === 'approved'
   const activeQuestion = form.questions.find((q) => q.questionId === selectedQid) ?? form.questions[0]
@@ -182,7 +189,9 @@ export const ExamSetupScreen: React.FC = () => {
                     <span className="text-[#A9A49A]">Textbook PDF (Optional)</span>
                     <input type="file" accept=".pdf" onChange={(e) => setBookFile(e.target.files?.[0] ?? null)} className="block w-full text-xs text-[#A9A49A]" />
                   </label>
-                  {uploadError && <div className="text-rose-300">{uploadError}</div>}
+                  {(uploadError || form.rubricDraftError) && (
+                    <div role="alert" className="text-rose-300">{uploadError || form.rubricDraftError}</div>
+                  )}
                   <button
                     type="button"
                     disabled={uploading || !paperFile || !keyFile}
@@ -363,7 +372,7 @@ export const ExamSetupScreen: React.FC = () => {
           ) : (
             <button
               type="button"
-              disabled={validation.errors.length > 0}
+              disabled={validation.errors.length > 0 || Boolean(form.rubricDraftError)}
               onClick={async () => {
                 saveExamDraft(form)
                 const approved = await approveExamRubric(form.examId, resolutions, editedHalfMarks)

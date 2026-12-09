@@ -72,6 +72,7 @@ export function mapApiExam(raw: any): { exam: ExamRecord; rawRubricDraft: any | 
       rubricRevisionId: raw.rubric_revision_id ?? null,
       rubricStatus: (raw.rubric_state === 'approved' ? 'approved' : 'needs_review') as ExamRecord['rubricStatus'],
       rubricVersion: Number(raw.rubric_version ?? 0),
+      rubricDraftError: raw.rubric_draft_error ?? undefined,
       sources: {
         paper: { filename: String(raw.paper_filename ?? 'paper.pdf'), status: 'parsed', pages: Number(raw.paper_pages ?? 1) },
         key: { filename: String(raw.key_filename ?? 'key.pdf'), status: 'matched', pages: Number(raw.key_pages ?? 1) },
