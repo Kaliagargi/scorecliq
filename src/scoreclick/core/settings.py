@@ -179,7 +179,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     )
 
     expected_schema_version = (
-        source.get("SCORECLICK_SCHEMA_VERSION") or "0003_exam_intake"
+        source.get("SCORECLICK_SCHEMA_VERSION") or "0011_review_and_feedback"
     ).strip()
     if not expected_schema_version:
         raise ConfigError("SCORECLICK_SCHEMA_VERSION cannot be empty")

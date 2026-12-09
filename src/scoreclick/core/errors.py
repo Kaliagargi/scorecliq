@@ -55,3 +55,10 @@ class OperationalError(ScoreClickError):
 
     exit_code = EXIT_OPERATIONAL_FAILURE
     code = "operational_failure"
+
+
+class ConflictError(ScoreClickError):
+    """Raised on optimistic concurrency or state conflict (HTTP 409)."""
+
+    exit_code = EXIT_BLOCKED_PREREQUISITE
+    code = "conflict"

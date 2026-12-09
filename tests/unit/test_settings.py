@@ -28,7 +28,7 @@ class TestLoadSettings(unittest.TestCase):
         self.assertEqual(settings.blob_root, Path("./private/pilot-01/blobs"))
         self.assertEqual(settings.limits.db_connect_timeout_s, 3.5)
         self.assertEqual(settings.limits.db_statement_timeout_ms, 2500)
-        self.assertEqual(settings.expected_schema_version, "0003_exam_intake")
+        self.assertEqual(settings.expected_schema_version, "0011_review_and_feedback")
 
         safe = settings.to_safe_dict()
         rendered = repr(settings)

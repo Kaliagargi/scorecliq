@@ -172,6 +172,15 @@ class SourceRegion:
             "transform": self.transform,
         }
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SourceRegion:
+        bbox = raw.get("bbox", [0.0, 0.0, 1.0, 1.0])
+        return cls(
+            page_number=int(raw["page_number"]),
+            bbox=(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])),
+            transform=dict(raw.get("transform", {})),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class QuestionPart:
@@ -191,6 +200,16 @@ class QuestionPart:
             "max_half_marks": self.max_half_marks,
             "source_regions": [r.to_dict() for r in self.source_regions],
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QuestionPart:
+        return cls(
+            part_id=str(raw["part_id"]),
+            label=str(raw["label"]),
+            prompt=str(raw.get("prompt", "")),
+            max_half_marks=int(raw["max_half_marks"]) if raw.get("max_half_marks") is not None else None,
+            source_regions=tuple(SourceRegion.from_dict(r) for r in raw.get("source_regions", [])),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +241,21 @@ class QuestionItem:
             "ambiguity_reason": self.ambiguity_reason,
         }
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QuestionItem:
+        return cls(
+            question_id=str(raw["question_id"]),
+            number_label=str(raw.get("number_label", raw["question_id"])),
+            prompt=str(raw.get("prompt", "")),
+            max_half_marks=int(raw["max_half_marks"]) if raw.get("max_half_marks") is not None else None,
+            parts=tuple(QuestionPart.from_dict(p) for p in raw.get("parts", [])),
+            choice_group_id=raw.get("choice_group_id"),
+            option_label=raw.get("option_label"),
+            source_regions=tuple(SourceRegion.from_dict(r) for r in raw.get("source_regions", [])),
+            ambiguous=bool(raw.get("ambiguous", False)),
+            ambiguity_reason=raw.get("ambiguity_reason"),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ExamDraft:
@@ -241,6 +275,17 @@ class ExamDraft:
             "questions": [q.to_dict() for q in self.questions],
             "ambiguous_items": list(self.ambiguous_items),
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ExamDraft:
+        adv = raw.get("advertised_total_half_marks")
+        return cls(
+            exam_id=str(raw["exam_id"]),
+            paper_document_id=str(raw["paper_document_id"]),
+            advertised_total_half_marks=int(adv) if adv is not None else None,
+            questions=tuple(QuestionItem.from_dict(q) for q in raw.get("questions", [])),
+            ambiguous_items=tuple(dict(a) for a in raw.get("ambiguous_items", [])),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +311,19 @@ class KeyEntry:
             "matched": self.matched,
         }
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> KeyEntry:
+        awarded = raw.get("awarded_half_marks")
+        return cls(
+            raw_label=str(raw["raw_label"]),
+            canonical_question_id=raw.get("canonical_question_id"),
+            canonical_part_id=raw.get("canonical_part_id"),
+            answer_text=str(raw.get("answer_text", "")),
+            awarded_half_marks=int(awarded) if awarded is not None else None,
+            evidence=SourceRegion.from_dict(raw["evidence"]),
+            matched=bool(raw.get("matched", False)),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class KeyMapping:
@@ -285,6 +343,16 @@ class KeyMapping:
             "unmatched_entries": [e.to_dict() for e in self.unmatched_entries],
             "questions_missing_key": list(self.questions_missing_key),
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> KeyMapping:
+        return cls(
+            exam_id=str(raw["exam_id"]),
+            key_document_id=str(raw["key_document_id"]),
+            matched_entries=tuple(KeyEntry.from_dict(e) for e in raw.get("matched_entries", [])),
+            unmatched_entries=tuple(KeyEntry.from_dict(e) for e in raw.get("unmatched_entries", [])),
+            questions_missing_key=tuple(str(q) for q in raw.get("questions_missing_key", [])),
+        )
 
 
 @dataclass(frozen=True, slots=True)

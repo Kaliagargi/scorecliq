@@ -17,13 +17,25 @@ class ExamRevisionState(StrEnum):
 
 
 class BatchState(StrEnum):
-    """Lifecycle states for a graded script batch."""
+    """Aggregate lifecycle states for a batch."""
+
+    RECEIVED = "received"
+    PROCESSING = "processing"
+    NEEDS_REVIEW = "needs_review"
+    APPROVED = "approved"
+    PARTIALLY_RELEASED = "partially_released"
+    RELEASED = "released"
+
+
+class ScriptRevisionState(StrEnum):
+    """Lifecycle states for an individual student script revision."""
 
     RECEIVED = "received"
     PROCESSING = "processing"
     NEEDS_REVIEW = "needs_review"
     APPROVED = "approved"
     RELEASED = "released"
+    SUPERSEDED = "superseded"
 
 
 class AnswerDisposition(StrEnum):

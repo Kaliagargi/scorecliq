@@ -48,12 +48,12 @@ class TestBootstrapIntegration(unittest.TestCase):
             )
             with open_services(settings) as services:
                 version = services.db.apply_bootstrap_migration()
-                self.assertEqual(version, "0003_exam_intake")
+                self.assertEqual(version, "0011_review_and_feedback")
                 readiness = check_readiness(services, run_id="int_live")
 
             self.assertTrue(readiness.ready)
             self.assertEqual(readiness.database, "ok")
-            self.assertEqual(readiness.schema_version, "0003_exam_intake")
+            self.assertEqual(readiness.schema_version, "0011_review_and_feedback")
             self.assertEqual(readiness.blob_write_read, "ok")
 
 
